@@ -116,27 +116,27 @@ class ReviewService : AccessibilityService() {
                 fail("Reviews page ka top nahi mila (Search reviews bar nahi dikha)")
                 return
             }
+            Thread.sleep(2500)   // fling khatam hone do, warna chip hil raha hota hai
 
             // B) Sort chip (Most relevant) dhundo, uske right mein rating chip hota hai
             Shared.status = "${star}★: rating filter select kar raha hoon"
             var items = readScreen()
-            val sortRect = findSortRect(items)
-            if (sortRect == null) {
-                fail("Sort chip (Most relevant) nahi mila")
-                return
-            }
-            val ratingChip = findRatingChip(items, sortRect)
-            if (ratingChip == null) {
-                fail("Rating chip nahi mila")
-                return
-            }
 
             // C) Rating chip dabao, neeche bottom sheet khulta hai: All, 5 ★, 4 ★ ... 1 ★
             //    Option ek poori-chaudi (wide) clickable row hoti hai, desc jaise "5 ★" ya "5 ★ Selected"
             val menuRegex = Regex("(?i)^\\s*" + star + "\\s*-?\\s*(★|stars?)?\\s*(selected)?\\s*\$")
             var menuItem: Item? = null
-            for (attempt in 1..2) {
-                clickItem(ratingChip, attempt == 2)
+            for (attempt in 1..3) {
+                // Har baar taaza screen padho (page hil raha ho to purani jagah galat hoti hai)
+                items = readScreen()
+                val sortRect = findSortRect(items)
+                val ratingChip = if (sortRect == null) null else findRatingChip(items, sortRect)
+                if (ratingChip == null) {
+                    dumpScreen("${star}★ rating chip nahi mila (attempt $attempt)")
+                    Thread.sleep(1500)
+                    continue
+                }
+                clickItem(ratingChip, attempt >= 2)
                 Thread.sleep(1500)
                 items = readScreen()
                 menuItem = items.firstOrNull {
