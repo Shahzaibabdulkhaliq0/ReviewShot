@@ -118,63 +118,55 @@ class ReviewService : AccessibilityService() {
             }
             Thread.sleep(2500)   // fling khatam hone do, warna chip hil raha hota hai
 
-            // B) Sort chip (Most relevant) dhundo, uske right mein rating chip hota hai
+            // B+C) Rating chip se bottom sheet kholo (kai tareeqon se), phir star ka option dabao
             Shared.status = "${star}★: rating filter select kar raha hoon"
-            var items = readScreen()
-
-            // C) Rating chip dabao, neeche bottom sheet khulta hai: All, 5 ★, 4 ★ ... 1 ★
-            //    Option ek poori-chaudi (wide) clickable row hoti hai, desc jaise "5 ★" ya "5 ★ Selected"
             val menuRegex = Regex("(?i)^\\s*" + star + "\\s*-?\\s*(★|stars?)?\\s*(selected)?\\s*\$")
-            var menuItem: Item? = null
-            for (attempt in 1..3) {
-                // Har baar taaza screen padho (page hil raha ho to purani jagah galat hoti hai)
-                items = readScreen()
-                val sortRect = findSortRect(items)
-                val ratingChip = if (sortRect == null) null else findRatingChip(items, sortRect)
-                if (ratingChip == null) {
-                    dumpScreen("${star}★ rating chip nahi mila (attempt $attempt)")
-                    Thread.sleep(1500)
-                    continue
-                }
-                clickItem(ratingChip, attempt >= 2)
-                Thread.sleep(1500)
-                items = readScreen()
-                menuItem = items.firstOrNull {
-                    (menuRegex.matches(it.text) || menuRegex.matches(it.desc)) &&
-                        it.node.isClickable &&
-                        it.rect.width() > 600
+            var chosen = false
+            if (openRatingSheet()) {
+                var menuItem: Item? = null
+                for (attempt in 1..3) {
+                    val sheetItems = readScreen()
+                    menuItem = sheetItems.firstOrNull {
+                        (menuRegex.matches(it.text) || menuRegex.matches(it.desc)) &&
+                            it.node.isClickable &&
+                            it.rect.width() > 600
+                    }
+                    if (menuItem != null) {
+                        break
+                    }
+                    Thread.sleep(1000)
                 }
                 if (menuItem != null) {
-                    break
+                    clickItem(menuItem, false)
+                    Thread.sleep(3500)
+                    chosen = true
+                } else {
+                    dumpScreen("${star}★ sheet khul gayi lekin option nahi mila")
                 }
-                dumpScreen("${star}★ dropdown option nahi mila (attempt $attempt)")
-                // Agar sheet khul chuka hai (title "Rating" dikh raha hai) to dobara tap mat karo
-                if (items.any { it.text.trim() == "Rating" }) {
-                    break
-                }
+            } else {
+                dumpScreen("${star}★ rating sheet khul nahi saki (6 tareeqe try kiye)")
             }
-            if (menuItem == null) {
-                fail("${star}★ ka option dropdown mein nahi mila. Download/ReviewShot_debug mein file save hui hai.")
+
+            // D) Agar app khud select na kar saki, to tum khud select karo. App intezar karegi
+            if (!chosen) {
+                Shared.status = "${star}★: Rating chip se ${star} ★ khud select karo (90 sec ka time)"
+                notifyUser(3, "ReviewShot: ${star}★ khud select karo", "Rating chip dabao aur ${star} ★ chuno. Phir app khud aage chalegi.", true)
+                for (w in 1..90) {
+                    if (Shared.stopRequested || starSelected(star)) {
+                        break
+                    }
+                    Thread.sleep(1000)
+                }
+                Thread.sleep(3000)
+            }
+
+            if (Shared.stopRequested) {
+                finish("Stop kar diya", counts)
                 return
             }
 
-            // D) Option dabao, list reload hone do
-            clickItem(menuItem, false)
-            Thread.sleep(3500)
-
             // E) Check: rating chip mein ab wohi number dikh raha hai?
-            items = readScreen()
-            val newSortRect = findSortRect(items)
-            val rowRegex = Regex("(?i)(^|[^0-9.])" + star + "([^0-9.]|\$)")
-            var verified = false
-            if (newSortRect != null) {
-                verified = items.any {
-                    it.rect.left >= newSortRect.right - 5 &&
-                        abs(it.rect.centerY() - newSortRect.centerY()) < 90 &&
-                        (rowRegex.containsMatchIn(it.text) || rowRegex.containsMatchIn(it.desc))
-                }
-            }
-            if (!verified) {
+            if (!starSelected(star)) {
                 dumpScreen("${star}★ select hone ka confirm nahi hua")
                 fail("${star}★ filter lag gaya ya nahi, confirm nahi hua. Debug file save hui hai.")
                 return
@@ -307,6 +299,78 @@ class ReviewService : AccessibilityService() {
     }
 
     // ------------------------------------------------------------------
+    // Helper: rating sheet kholna (kai tareeqe) aur check karna
+    // ------------------------------------------------------------------
+    private fun isSheetOpen(items: List<Item>): Boolean {
+        return items.any { it.text.trim() == "Rating" && it.rect.top > 900 }
+    }
+
+    private fun starSelected(star: Int): Boolean {
+        val items = readScreen()
+        val sortRect = findSortRect(items) ?: return false
+        val rowRegex = Regex("(?i)(^|[^0-9.])" + star + "([^0-9.]|\$)")
+        return items.any {
+            it.rect.left >= sortRect.right - 5 &&
+                abs(it.rect.centerY() - sortRect.centerY()) < 90 &&
+                (rowRegex.containsMatchIn(it.text) || rowRegex.containsMatchIn(it.desc))
+        }
+    }
+
+    private fun openRatingSheet(): Boolean {
+        for (way in 1..6) {
+            val items = readScreen()
+            if (isSheetOpen(items)) {
+                return true
+            }
+            val sortRect = findSortRect(items)
+            val chip = if (sortRect == null) null else findRatingChip(items, sortRect)
+            if (chip == null) {
+                Thread.sleep(1500)
+                continue
+            }
+            var box: AccessibilityNodeInfo? = chip.node
+            var hops = 0
+            while (box != null && !box.isClickable && hops < 6) {
+                box = box.parent
+                hops++
+            }
+            val boxRect = Rect()
+            if (box != null && box.isClickable) {
+                box.getBoundsInScreen(boxRect)
+            } else {
+                boxRect.set(chip.rect)
+            }
+
+            if (way == 1) {
+                box?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } else if (way == 2) {
+                chip.node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+                Thread.sleep(300)
+                box?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } else if (way == 3) {
+                tapAt(boxRect.centerX(), boxRect.centerY())
+            } else if (way == 4) {
+                tapAt(boxRect.right - 70, boxRect.centerY())
+            } else if (way == 5) {
+                tapAt(boxRect.left + 70, boxRect.centerY())
+            } else {
+                chip.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            Thread.sleep(1500)
+            if (isSheetOpen(readScreen())) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun tapAt(x: Int, y: Int) {
+        val p = Path()
+        p.moveTo(x.toFloat(), y.toFloat())
+        gesture(p, 60)
+    }
+
+    // ------------------------------------------------------------------
     // Helper: click / tap
     // ------------------------------------------------------------------
     private fun clickItem(item: Item, forceTap: Boolean) {
@@ -401,13 +465,20 @@ class ReviewService : AccessibilityService() {
     private fun dumpScreen(title: String) {
         try {
             val sb = StringBuilder()
-            sb.append(title).append("\n\n")
+            sb.append(title).append("\n")
+            sb.append("windows: ")
+            for (w in windows) {
+                sb.append(w.type).append(":").append(w.root?.packageName).append(" ")
+            }
+            sb.append("\n\n")
             for (item in readScreen()) {
                 sb.append(item.rect.toShortString())
                 sb.append(" | text='").append(item.text).append("'")
                 sb.append(" | desc='").append(item.desc).append("'")
                 sb.append(" | class=").append(item.node.className)
                 sb.append(" | clickable=").append(item.node.isClickable)
+                sb.append(" | enabled=").append(item.node.isEnabled)
+                sb.append(" | checked=").append(item.node.isChecked)
                 sb.append("\n")
             }
             val values = ContentValues()
