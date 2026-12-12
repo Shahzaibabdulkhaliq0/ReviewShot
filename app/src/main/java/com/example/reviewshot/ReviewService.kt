@@ -130,10 +130,10 @@ class ReviewService : AccessibilityService() {
                 fail("Rating chip nahi mila")
                 return
             }
-            val rowY = sortRect.centerY()
 
-            // C) Rating chip dabao, dropdown mein "star" wala option dhundo
-            val menuRegex = Regex("(?i)^\\s*" + star + "\\s*-?\\s*(★|stars?)?\\s*\$")
+            // C) Rating chip dabao, neeche bottom sheet khulta hai: All, 5 ★, 4 ★ ... 1 ★
+            //    Option ek poori-chaudi (wide) clickable row hoti hai, desc jaise "5 ★" ya "5 ★ Selected"
+            val menuRegex = Regex("(?i)^\\s*" + star + "\\s*-?\\s*(★|stars?)?\\s*(selected)?\\s*\$")
             var menuItem: Item? = null
             for (attempt in 1..2) {
                 clickItem(ratingChip, attempt == 2)
@@ -141,12 +141,17 @@ class ReviewService : AccessibilityService() {
                 items = readScreen()
                 menuItem = items.firstOrNull {
                     (menuRegex.matches(it.text) || menuRegex.matches(it.desc)) &&
-                        abs(it.rect.centerY() - rowY) >= 90
+                        it.node.isClickable &&
+                        it.rect.width() > 600
                 }
                 if (menuItem != null) {
                     break
                 }
                 dumpScreen("${star}★ dropdown option nahi mila (attempt $attempt)")
+                // Agar sheet khul chuka hai (title "Rating" dikh raha hai) to dobara tap mat karo
+                if (items.any { it.text.trim() == "Rating" }) {
+                    break
+                }
             }
             if (menuItem == null) {
                 fail("${star}★ ka option dropdown mein nahi mila. Download/ReviewShot_debug mein file save hui hai.")
