@@ -41,6 +41,10 @@ class ReviewService : AccessibilityService() {
     }
 
     private val shotExecutor = Executors.newSingleThreadExecutor()
+    private val saveExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var saveFailed = false
 
     @Volatile
     private var worker: Thread? = null
@@ -98,6 +102,7 @@ class ReviewService : AccessibilityService() {
         }
         Shared.running = true
         Shared.stopRequested = false
+        saveFailed = false
         val t = Thread {
             try {
                 runJob()
@@ -142,33 +147,65 @@ class ReviewService : AccessibilityService() {
             if (Shared.stopRequested) {
                 throw InterruptedException()
             }
+            if (saveFailed) {
+                fail("Screenshot save nahi hua. Folder dobara chuno.")
+                return
+            }
 
-            // 2) Poori screen ka screenshot
-            val bmp = takeShot()
+            // 2) Poori screen ka screenshot. Do baar le kar dekhta hai ke screen thehar gayi hai
+            //    (images load ho chuki hain), tabhi aage barhta hai
+            var bmp: Bitmap? = null
+            var hash = 0L
+            for (t in 1..4) {
+                val a = takeShot()
+                if (a == null) {
+                    break
+                }
+                val ha = shotHash(a)
+                Thread.sleep(380)
+                val b = takeShot()
+                if (b == null) {
+                    bmp = a
+                    hash = ha
+                    break
+                }
+                val hb = shotHash(b)
+                if (ha == hb || t == 4) {
+                    a.recycle()
+                    bmp = b
+                    hash = hb
+                    break
+                }
+                a.recycle()
+                b.recycle()
+                Thread.sleep(150)
+            }
             if (bmp == null) {
                 fail("Screenshot nahi ban saka")
                 return
             }
-            val hash = shotHash(bmp)
 
             if (first || hash != lastHash) {
                 shotNo++
                 val name = "shot_" + stamp + "_" + shotNo.toString().padStart(4, '0') + ".jpg"
-                val saved = saveShot(bmp, name)
-                if (!saved) {
-                    bmp.recycle()
-                    fail("Screenshot save nahi hua. Folder dobara chuno.")
-                    return
+                val toSave: Bitmap = bmp
+                // Save peeche (background) mein hota hai, scroll ruka nahi rehta
+                saveExecutor.execute {
+                    val ok = saveShot(toSave, name)
+                    toSave.recycle()
+                    if (!ok) {
+                        saveFailed = true
+                    }
                 }
                 sameCount = 0
                 Shared.status = "$shotNo screenshots ho gaye"
                 notifyUser(1, "ReviewShot chal raha hai", Shared.status, false)
             } else {
                 sameCount++
+                bmp.recycle()
             }
             first = false
             lastHash = hash
-            bmp.recycle()
 
             // 3) Screen 3 baar lagatar wohi rahi to list khatam
             if (sameCount >= 3) {
@@ -184,7 +221,14 @@ class ReviewService : AccessibilityService() {
                     simpleSwipe()
                 }
             }
-            Thread.sleep(1500L + 700L * sameCount)
+            Thread.sleep(500L + 700L * sameCount)
+        }
+
+        // Baqi bache hue screenshots save hone ka intezar
+        saveExecutor.submit(Runnable { }).get(30, TimeUnit.SECONDS)
+        if (saveFailed) {
+            fail("Screenshot save nahi hua. Folder dobara chuno.")
+            return
         }
 
         val summary = "Total $shotNo screenshots ho gaye."
@@ -204,15 +248,15 @@ class ReviewService : AccessibilityService() {
         val p1 = Path()
         p1.moveTo(x, fromY)
         p1.lineTo(x, toY)
-        val s1 = GestureDescription.StrokeDescription(p1, 0, 1200, true)
+        val s1 = GestureDescription.StrokeDescription(p1, 0, 500, true)
         if (!dispatchStroke(s1)) {
             return false
         }
 
-        // Ungli wahin 250 ms rok kar chhodo (fling nahi hoga)
+        // Ungli wahin 150 ms rok kar chhodo (fling nahi hoga)
         val p2 = Path()
         p2.moveTo(x, toY)
-        val s2 = s1.continueStroke(p2, 0, 250, false)
+        val s2 = s1.continueStroke(p2, 0, 150, false)
         return dispatchStroke(s2)
     }
 
@@ -221,7 +265,7 @@ class ReviewService : AccessibilityService() {
         val p = Path()
         p.moveTo(dm.widthPixels / 2f, dm.heightPixels * 0.88f)
         p.lineTo(dm.widthPixels / 2f, dm.heightPixels * 0.12f)
-        dispatchStroke(GestureDescription.StrokeDescription(p, 0, 1000))
+        dispatchStroke(GestureDescription.StrokeDescription(p, 0, 600))
     }
 
     private fun dispatchStroke(stroke: GestureDescription.StrokeDescription): Boolean {
@@ -275,6 +319,15 @@ class ReviewService : AccessibilityService() {
     // Screenshot lena
     // ------------------------------------------------------------------
     private fun takeShot(): Bitmap? {
+        var r = takeShotOnce()
+        if (r == null) {
+            Thread.sleep(450)
+            r = takeShotOnce()
+        }
+        return r
+    }
+
+    private fun takeShotOnce(): Bitmap? {
         val latch = CountDownLatch(1)
         var result: Bitmap? = null
         takeScreenshot(Display.DEFAULT_DISPLAY, shotExecutor, object : AccessibilityService.TakeScreenshotCallback {
