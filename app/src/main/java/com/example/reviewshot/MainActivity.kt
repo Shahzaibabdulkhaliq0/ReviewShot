@@ -1,28 +1,37 @@
 package com.example.reviewshot
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.widget.Button
+import android.widget.ImageView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var tvStatus: TextView
+    private val labels = arrayOf("Slowest", "Slow", "Balanced", "Fast", "Max")
 
-    // Har 1 second status text refresh karta hai
+    private lateinit var imgAccess: ImageView
+    private lateinit var tvAccessSub: TextView
+    private lateinit var tvFolderSub: TextView
+    private lateinit var tvStatus: TextView
+    private lateinit var btnStart: TextView
+    private lateinit var tvScrollLbl: TextView
+    private lateinit var tvCaptureLbl: TextView
+
     private val refresher = object : Runnable {
         override fun run() {
-            val serviceText = if (ReviewService.instance == null) "Service: OFF (Accessibility Settings mein ON karo)" else "Service: ON"
-            val tree = getSharedPreferences("rs", MODE_PRIVATE).getString("tree", null)
-            val folderText = if (tree == null) "Folder: chuna nahi (default: Pictures/ReviewShot)" else "Folder: " + Uri.parse(tree).lastPathSegment
-            tvStatus.text = serviceText + "\n" + folderText + "\n\n" + Shared.status
+            refreshUi()
             handler.postDelayed(this, 1000)
         }
     }
@@ -31,52 +40,72 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        // Notification (tune) ki permission
-        requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        val prefs = getSharedPreferences("rs", MODE_PRIVATE)
 
-        val btnFolder = findViewById<Button>(R.id.btnFolder)
-        val btnStart = findViewById<Button>(R.id.btnStart)
-        val btnStop = findViewById<Button>(R.id.btnStop)
-        val btnSettings = findViewById<Button>(R.id.btnSettings)
+        imgAccess = findViewById(R.id.imgAccess)
+        tvAccessSub = findViewById(R.id.tvAccessSub)
+        tvFolderSub = findViewById(R.id.tvFolderSub)
         tvStatus = findViewById(R.id.tvStatus)
+        btnStart = findViewById(R.id.btnStart)
+        tvScrollLbl = findViewById(R.id.tvScrollLbl)
+        tvCaptureLbl = findViewById(R.id.tvCaptureLbl)
+        val sbScroll = findViewById<SeekBar>(R.id.sbScroll)
+        val sbCapture = findViewById<SeekBar>(R.id.sbCapture)
+        val swFloating = findViewById<Switch>(R.id.swFloating)
 
-        btnFolder.setOnClickListener {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 11)
-        }
-
-        btnSettings.setOnClickListener {
+        findViewById<android.view.View>(R.id.rowAccess).setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
-        btnStop.setOnClickListener {
-            ReviewService.instance?.stopNow()
-            Toast.makeText(this, "Stop", Toast.LENGTH_SHORT).show()
+        findViewById<android.view.View>(R.id.rowFolder).setOnClickListener {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 11)
         }
+
+        swFloating.isChecked = prefs.getBoolean("floating", true)
+        swFloating.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("floating", checked).apply()
+            ReviewService.instance?.applyFloating()
+        }
+
+        val scrollLevel = prefs.getInt("scroll", 3)
+        val captureLevel = prefs.getInt("capture", 3)
+        sbScroll.progress = scrollLevel - 1
+        sbCapture.progress = captureLevel - 1
+        tvScrollLbl.text = labels[scrollLevel - 1]
+        tvCaptureLbl.text = labels[captureLevel - 1]
+
+        sbScroll.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                tvScrollLbl.text = labels[p]
+                prefs.edit().putInt("scroll", p + 1).apply()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+
+        sbCapture.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                tvCaptureLbl.text = labels[p]
+                prefs.edit().putInt("capture", p + 1).apply()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
 
         btnStart.setOnClickListener {
             val service = ReviewService.instance
             if (service == null) {
-                Toast.makeText(this, "Pehle Accessibility service ON karo", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Enable Accessibility first", Toast.LENGTH_LONG).show()
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             } else if (Shared.running) {
-                Toast.makeText(this, "Pehle se chal raha hai", Toast.LENGTH_LONG).show()
+                service.stopNow()
             } else {
-                service.startJob()
-                Toast.makeText(this, "8 sec mein shuru. Ab woh screen kholo jo scroll karwani hai", Toast.LENGTH_LONG).show()
+                service.startJob(5000)
             }
         }
-    }
 
-    // Folder chunne ke baad
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        val uri = data?.data
-        if (requestCode == 11 && resultCode == RESULT_OK && uri != null) {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-            getSharedPreferences("rs", MODE_PRIVATE).edit().putString("tree", uri.toString()).apply()
-            Toast.makeText(this, "Folder set ho gaya", Toast.LENGTH_SHORT).show()
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
     }
 
@@ -88,5 +117,49 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(refresher)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 11 && resultCode == RESULT_OK && data?.data != null) {
+            val uri: Uri = data.data!!
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            contentResolver.takePersistableUriPermission(uri, flags)
+            getSharedPreferences("rs", MODE_PRIVATE).edit().putString("tree", uri.toString()).apply()
+            refreshUi()
+        }
+    }
+
+    private fun refreshUi() {
+        val on = ReviewService.instance != null
+        if (on) {
+            imgAccess.setImageResource(R.drawable.ic_check)
+            imgAccess.setColorFilter(Color.parseColor("#22C55E"))
+            tvAccessSub.text = "On"
+        } else {
+            imgAccess.setImageResource(R.drawable.ic_warn)
+            imgAccess.setColorFilter(Color.parseColor("#F59E0B"))
+            tvAccessSub.text = "Tap to enable"
+        }
+
+        val tree = getSharedPreferences("rs", MODE_PRIVATE).getString("tree", null)
+        if (tree == null) {
+            tvFolderSub.text = "Tap to choose (default: Pictures/ReviewShot)"
+        } else {
+            val last = Uri.parse(tree).lastPathSegment ?: "Selected"
+            tvFolderSub.text = last.substringAfter(':')
+        }
+
+        tvStatus.text = Shared.status
+
+        if (Shared.running) {
+            btnStart.text = "Stop"
+            btnStart.setBackgroundResource(R.drawable.bg_button_stop)
+            btnStart.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_stop, 0, 0, 0)
+        } else {
+            btnStart.text = "Start in 5s"
+            btnStart.setBackgroundResource(R.drawable.bg_button)
+            btnStart.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_play, 0, 0, 0)
+        }
     }
 }

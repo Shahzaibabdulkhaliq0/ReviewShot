@@ -11,15 +11,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Path
-import android.graphics.Rect
+import android.graphics.PixelFormat
 import android.net.Uri
-import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.view.Display
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -27,314 +36,237 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-// Activity aur Service ke beech shared status
 object Shared {
-    @Volatile var status: String = "Ready. Folder chuno, phir START dabao."
+    @Volatile var status: String = "Ready"
     @Volatile var running: Boolean = false
     @Volatile var stopRequested: Boolean = false
+    @Volatile var count: Int = 0
 }
 
 class ReviewService : AccessibilityService() {
 
     companion object {
         @Volatile var instance: ReviewService? = null
+
+        // index 0..4 = Slowest .. Max
+        val DRAG = longArrayOf(1000, 800, 600, 500, 400)
+        val HOLD = longArrayOf(250, 200, 150, 150, 120)
+        val SETTLE = longArrayOf(1500, 1000, 700, 500, 400)
+        val GAP = longArrayOf(500, 450, 400, 380, 350)
     }
 
+    private val ui = Handler(Looper.getMainLooper())
     private val shotExecutor = Executors.newSingleThreadExecutor()
     private val saveExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var saveFailed = false
+    @Volatile private var worker: Thread? = null
 
-    @Volatile
-    private var saveFailed = false
+    private var bubble: FrameLayout? = null
+    private var bubbleIcon: ImageView? = null
+    private var bubbleBadge: TextView? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
 
-    @Volatile
-    private var worker: Thread? = null
-
-    private var receiverOn = false
-
-    // Screen lock hote hi foran ruk jao
     private val screenOffReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
+        override fun onReceive(c: Context?, i: Intent?) {
             stopNow()
         }
     }
 
     override fun onServiceConnected() {
+        super.onServiceConnected()
         instance = this
-        if (!receiverOn) {
-            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
-            receiverOn = true
-        }
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(NotificationChannel("done", "Done", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel("progress", "Progress", NotificationManager.IMPORTANCE_LOW))
+        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        applyFloating()
     }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    override fun onInterrupt() {}
 
     override fun onDestroy() {
         stopNow()
-        if (receiverOn) {
-            try {
-                unregisterReceiver(screenOffReceiver)
-            } catch (e: Exception) {
-            }
-            receiverOn = false
-        }
+        try { unregisterReceiver(screenOffReceiver) } catch (e: Exception) {}
+        removeBubble()
         instance = null
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-    }
+    // ---------------- job control ----------------
 
-    override fun onInterrupt() {
-    }
-
-    // ------------------------------------------------------------------
-    // STOP: foran ruk jao (thread ko interrupt kar do)
-    // ------------------------------------------------------------------
     fun stopNow() {
-        Shared.stopRequested = true
-        worker?.interrupt()
+        if (Shared.running) {
+            Shared.stopRequested = true
+            worker?.interrupt()
+        }
     }
 
-    // ------------------------------------------------------------------
-    // START
-    // ------------------------------------------------------------------
-    fun startJob() {
-        if (Shared.running) {
-            return
-        }
+    fun startJob(delayMs: Long) {
+        if (Shared.running) return
         Shared.running = true
         Shared.stopRequested = false
+        Shared.count = 0
         saveFailed = false
+        refreshBubble()
         val t = Thread {
             try {
-                runJob()
+                runJob(delayMs)
             } catch (e: InterruptedException) {
-                Shared.status = "Ruk gaya (stop ya screen lock)."
-                notifyUser(2, "ReviewShot ruk gaya", "Tumne stop kiya ya screen lock hui.", false)
+                Shared.status = "Stopped · " + Shared.count + " shots"
+                notifyUser(2, "done", Shared.status)
             } catch (e: Exception) {
-                fail("Error: " + e.toString())
+                Shared.status = "Error"
+                notifyUser(2, "done", "Error")
             } finally {
                 Shared.running = false
-                getSystemService(NotificationManager::class.java).cancel(1)
+                setBubbleAlpha(1f)
+                refreshBubble()
+                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(1)
             }
         }
         worker = t
         t.start()
     }
 
-    // ------------------------------------------------------------------
-    // MAIN KAAM: screen ka screenshot, poori screen scroll, dobara screenshot ...
-    // jab tak end na aa jaye
-    // ------------------------------------------------------------------
-    private fun runJob() {
-        // 1) Countdown: is dauran jo screen scroll karwani hai woh kholo
-        for (sec in 8 downTo 1) {
-            Shared.status = "$sec sec mein shuru hoga. Jo screen scroll karwani hai woh kholo."
+    private fun failJob(msg: String) {
+        Shared.status = msg
+        notifyUser(2, "done", msg)
+    }
+
+    private fun runJob(delayMs: Long) {
+        val sp = getSharedPreferences("rs", MODE_PRIVATE)
+        val sl = (sp.getInt("scroll", 3) - 1).coerceIn(0, 4)
+        val cl = (sp.getInt("capture", 3) - 1).coerceIn(0, 4)
+        val dragMs = DRAG[sl]
+        val holdMs = HOLD[sl]
+        val settle = SETTLE[sl]
+        val gap = GAP[cl]
+        var extra = 0L
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+        var left = (delayMs / 1000).toInt()
+        while (left > 0) {
+            Shared.status = "Starting in $left"
+            notifyUser(1, "progress", Shared.status)
             Thread.sleep(1000)
+            left--
         }
 
-        val pkg = rootInActiveWindow?.packageName?.toString() ?: ""
-        if (pkg == "com.example.reviewshot") {
-            fail("ReviewShot hi khuli hai. Doosri screen kholo aur dobara START karo.")
+        val rootPkg = rootInActiveWindow?.packageName?.toString()
+        if (rootPkg == packageName) {
+            failJob("Open another screen first")
             return
         }
 
-        val stamp = SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date())
-        var shotNo = 0
-        var sameCount = 0
+        var count = 0
+        var same = 0
         var lastHash = 0L
-        var first = true
+        var iter = 0
 
-        while (shotNo < 1000) {
-            if (Shared.stopRequested) {
-                throw InterruptedException()
-            }
-            if (saveFailed) {
-                fail("Screenshot save nahi hua. Folder dobara chuno.")
-                return
-            }
+        while (iter < 1000 && same < 3) {
+            iter++
+            if (Shared.stopRequested) throw InterruptedException()
 
-            // 2) Poori screen ka screenshot. Do baar le kar dekhta hai ke screen thehar gayi hai
-            //    (images load ho chuki hain), tabhi aage barhta hai
-            var bmp: Bitmap? = null
-            var hash = 0L
-            for (t in 1..4) {
+            // hide bubble so it is not in the screenshot
+            setBubbleAlpha(0f)
+            Thread.sleep(110)
+
+            var accepted: Bitmap? = null
+            var acceptedHash = 0L
+            var tries = 0
+            while (accepted == null && tries < 4) {
+                tries++
                 val a = takeShot()
-                if (a == null) {
-                    break
+                Thread.sleep(gap)
+                val b = takeShot()
+                if (a == null || b == null) {
+                    a?.recycle()
+                    b?.recycle()
+                    Thread.sleep(500)
+                    continue
                 }
                 val ha = shotHash(a)
-                Thread.sleep(380)
-                val b = takeShot()
-                if (b == null) {
-                    bmp = a
-                    hash = ha
-                    break
-                }
                 val hb = shotHash(b)
-                if (ha == hb || t == 4) {
-                    a.recycle()
-                    bmp = b
-                    hash = hb
-                    break
-                }
                 a.recycle()
-                b.recycle()
-                Thread.sleep(150)
+                if (ha == hb || tries == 4) {
+                    accepted = b
+                    acceptedHash = hb
+                    if (ha != hb) {
+                        extra = minOf(extra + 250L, 1500L)
+                    }
+                } else {
+                    b.recycle()
+                    Thread.sleep(300)
+                }
             }
-            if (bmp == null) {
-                fail("Screenshot nahi ban saka")
+
+            setBubbleAlpha(1f)
+
+            val shot = accepted
+            if (shot == null) {
+                failJob("Capture failed")
                 return
             }
 
-            if (first || hash != lastHash) {
-                shotNo++
-                val name = "shot_" + stamp + "_" + shotNo.toString().padStart(4, '0') + ".jpg"
-                val toSave: Bitmap = bmp
-                // Save peeche (background) mein hota hai, scroll ruka nahi rehta
-                saveExecutor.execute {
-                    val ok = saveShot(toSave, name)
-                    toSave.recycle()
-                    if (!ok) {
-                        saveFailed = true
-                    }
-                }
-                sameCount = 0
-                Shared.status = "$shotNo screenshots ho gaye"
-                notifyUser(1, "ReviewShot chal raha hai", Shared.status, false)
+            if (count == 0 || acceptedHash != lastHash) {
+                count++
+                same = 0
+                lastHash = acceptedHash
+                Shared.count = count
+                val n = count
+                saveExecutor.execute { saveShot(shot, stamp, n) }
+                Shared.status = "Captured $count"
+                notifyUser(1, "progress", Shared.status)
+                refreshBubble()
             } else {
-                sameCount++
-                bmp.recycle()
-            }
-            first = false
-            lastHash = hash
-
-            // 3) Screen 3 baar lagatar wohi rahi to list khatam
-            if (sameCount >= 3) {
-                break
+                same++
+                shot.recycle()
             }
 
-            // 4) Poori screen scroll karo. Atak jaye to doosra tareeqa
-            if (sameCount == 2) {
-                scrollForwardAction()
-            } else {
-                val ok = preciseScroll()
-                if (!ok) {
-                    simpleSwipe()
-                }
-            }
-            Thread.sleep(500L + 700L * sameCount)
+            if (same >= 3) break
+
+            var ok = if (same == 2) scrollForwardAction() else preciseScroll(dragMs, holdMs)
+            if (!ok) ok = simpleSwipe()
+
+            Thread.sleep(settle + extra + 600L * same)
         }
 
-        // Baqi bache hue screenshots save hone ka intezar
         saveExecutor.submit(Runnable { }).get(30, TimeUnit.SECONDS)
+
         if (saveFailed) {
-            fail("Screenshot save nahi hua. Folder dobara chuno.")
-            return
+            failJob("Save failed · check folder")
+        } else {
+            Shared.status = "Done · $count shots"
+            notifyUser(2, "done", Shared.status)
         }
-
-        val summary = "Total $shotNo screenshots ho gaye."
-        Shared.status = "Khatam. $summary"
-        notifyUser(2, "ReviewShot: kaam mukammal", summary, true)
     }
 
-    // ------------------------------------------------------------------
-    // Scroll: ek poori screen (thoda sa overlap), ungli rok kar uthate hain taake fling na ho
-    // ------------------------------------------------------------------
-    private fun preciseScroll(): Boolean {
-        val dm = resources.displayMetrics
-        val x = dm.widthPixels / 2f
-        val fromY = dm.heightPixels * 0.88f
-        val toY = dm.heightPixels * 0.12f
+    // ---------------- screenshot ----------------
 
-        val p1 = Path()
-        p1.moveTo(x, fromY)
-        p1.lineTo(x, toY)
-        val s1 = GestureDescription.StrokeDescription(p1, 0, 500, true)
-        if (!dispatchStroke(s1)) {
-            return false
-        }
-
-        // Ungli wahin 150 ms rok kar chhodo (fling nahi hoga)
-        val p2 = Path()
-        p2.moveTo(x, toY)
-        val s2 = s1.continueStroke(p2, 0, 150, false)
-        return dispatchStroke(s2)
-    }
-
-    private fun simpleSwipe() {
-        val dm = resources.displayMetrics
-        val p = Path()
-        p.moveTo(dm.widthPixels / 2f, dm.heightPixels * 0.88f)
-        p.lineTo(dm.widthPixels / 2f, dm.heightPixels * 0.12f)
-        dispatchStroke(GestureDescription.StrokeDescription(p, 0, 600))
-    }
-
-    private fun dispatchStroke(stroke: GestureDescription.StrokeDescription): Boolean {
-        val latch = CountDownLatch(1)
-        var completed = false
-        val g = GestureDescription.Builder().addStroke(stroke).build()
-        val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                completed = true
-                latch.countDown()
-            }
-
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                latch.countDown()
-            }
-        }, null)
-        if (!sent) {
-            return false
-        }
-        latch.await(10, TimeUnit.SECONDS)
-        return completed
-    }
-
-    // Backup tareeqa: list ko system se "agla page" kehna
-    private fun scrollForwardAction() {
-        val list = findScrollable(rootInActiveWindow)
-        list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-    }
-
-    private fun findScrollable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) {
-            return null
-        }
-        if (node.isScrollable) {
-            val r = Rect()
-            node.getBoundsInScreen(r)
-            if (r.height() > 800) {
-                return node
-            }
-        }
-        for (i in 0 until node.childCount) {
-            val found = findScrollable(node.getChild(i))
-            if (found != null) {
-                return found
-            }
-        }
-        return null
-    }
-
-    // ------------------------------------------------------------------
-    // Screenshot lena
-    // ------------------------------------------------------------------
     private fun takeShot(): Bitmap? {
-        var r = takeShotOnce()
-        if (r == null) {
+        var bmp = takeShotOnce()
+        if (bmp == null) {
             Thread.sleep(450)
-            r = takeShotOnce()
+            bmp = takeShotOnce()
         }
-        return r
+        return bmp
     }
 
     private fun takeShotOnce(): Bitmap? {
         val latch = CountDownLatch(1)
-        var result: Bitmap? = null
-        takeScreenshot(Display.DEFAULT_DISPLAY, shotExecutor, object : AccessibilityService.TakeScreenshotCallback {
-            override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                val hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
-                result = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                screenshot.hardwareBuffer.close()
+        var out: Bitmap? = null
+        takeScreenshot(Display.DEFAULT_DISPLAY, shotExecutor, object : TakeScreenshotCallback {
+            override fun onSuccess(r: ScreenshotResult) {
+                try {
+                    val hb = r.hardwareBuffer
+                    val hw = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
+                    out = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                    hw?.recycle()
+                    hb.close()
+                } catch (e: Exception) {
+                }
                 latch.countDown()
             }
 
@@ -342,19 +274,18 @@ class ReviewService : AccessibilityService() {
                 latch.countDown()
             }
         })
-        latch.await(10, TimeUnit.SECONDS)
-        return result
+        latch.await(3, TimeUnit.SECONDS)
+        return out
     }
 
-    // Screenshot ka chhota sa "fingerprint": do screenshot same hain ya nahi
-    private fun shotHash(bmp: Bitmap): Long {
+    private fun shotHash(b: Bitmap): Long {
         var h = 1125899906842597L
-        var y = (bmp.height * 0.08).toInt()
-        val yEnd = (bmp.height * 0.92).toInt()
-        while (y < yEnd) {
+        var y = 120
+        val endY = b.height - 40
+        while (y < endY) {
             var x = 0
-            while (x < bmp.width) {
-                h = h * 31 + (bmp.getPixel(x, y) and 0x00F0F0F0)
+            while (x < b.width) {
+                h = 31 * h + (b.getPixel(x, y) and 0x00F0F0F0)
                 x += 24
             }
             y += 24
@@ -362,59 +293,241 @@ class ReviewService : AccessibilityService() {
         return h
     }
 
-    // ------------------------------------------------------------------
-    // Save: tumhare chune hue folder mein. Folder na chuna ho to Pictures/ReviewShot
-    // ------------------------------------------------------------------
-    private fun saveShot(bmp: Bitmap, name: String): Boolean {
-        val treeStr = getSharedPreferences("rs", Context.MODE_PRIVATE).getString("tree", null)
-
-        if (treeStr != null) {
-            try {
-                val tree = Uri.parse(treeStr)
-                val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-                val doc = DocumentsContract.createDocument(contentResolver, parent, "image/jpeg", name) ?: return false
-                val out = contentResolver.openOutputStream(doc) ?: return false
-                bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+    private fun saveShot(b: Bitmap, stamp: String, n: Int) {
+        try {
+            val name = "shot_" + stamp + "_" + n.toString().padStart(4, '0') + ".jpg"
+            val tree = getSharedPreferences("rs", MODE_PRIVATE).getString("tree", null)
+            var out: OutputStream? = null
+            if (tree != null) {
+                val treeUri = Uri.parse(tree)
+                val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                val parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val doc = DocumentsContract.createDocument(contentResolver, parent, "image/jpeg", name)
+                if (doc != null) out = contentResolver.openOutputStream(doc)
+            }
+            if (out == null) {
+                val v = ContentValues()
+                v.put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                v.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ReviewShot")
+                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
+                if (uri != null) out = contentResolver.openOutputStream(uri)
+            }
+            if (out == null) {
+                saveFailed = true
+            } else {
+                b.compress(Bitmap.CompressFormat.JPEG, 92, out)
                 out.close()
-                return true
-            } catch (e: Exception) {
-                return false
+            }
+        } catch (e: Exception) {
+            saveFailed = true
+        } finally {
+            b.recycle()
+        }
+    }
+
+    // ---------------- scrolling ----------------
+
+    private fun runGesture(s: GestureDescription.StrokeDescription): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        val g = GestureDescription.Builder().addStroke(s).build()
+        val started = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                ok = true
+                latch.countDown()
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                latch.countDown()
+            }
+        }, null)
+        if (!started) return false
+        latch.await(5, TimeUnit.SECONDS)
+        return ok
+    }
+
+    private fun preciseScroll(dragMs: Long, holdMs: Long): Boolean {
+        val m = resources.displayMetrics
+        val x = m.widthPixels / 2f
+        val y1 = m.heightPixels * 0.88f
+        val y2 = m.heightPixels * 0.12f
+        val p1 = Path()
+        p1.moveTo(x, y1)
+        p1.lineTo(x, y2)
+        val s1 = GestureDescription.StrokeDescription(p1, 0, dragMs, true)
+        if (!runGesture(s1)) return false
+        val p2 = Path()
+        p2.moveTo(x, y2)
+        p2.lineTo(x, y2)
+        val s2 = s1.continueStroke(p2, 0, holdMs, false)
+        return runGesture(s2)
+    }
+
+    private fun simpleSwipe(): Boolean {
+        val m = resources.displayMetrics
+        val x = m.widthPixels / 2f
+        val p = Path()
+        p.moveTo(x, m.heightPixels * 0.80f)
+        p.lineTo(x, m.heightPixels * 0.20f)
+        return runGesture(GestureDescription.StrokeDescription(p, 0, 450))
+    }
+
+    private fun scrollForwardAction(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val n = queue.removeFirst()
+            if (n.isScrollable && n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) return true
+            for (i in 0 until n.childCount) {
+                val c = n.getChild(i)
+                if (c != null) queue.add(c)
+            }
+        }
+        return false
+    }
+
+    // ---------------- notifications ----------------
+
+    private fun notifyUser(id: Int, channel: String, text: String) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val b = Notification.Builder(this, channel)
+            .setSmallIcon(R.drawable.ic_camera)
+            .setContentTitle("ReviewShot")
+            .setContentText(text)
+            .setOnlyAlertOnce(true)
+        if (channel == "progress") b.setOngoing(true)
+        nm.notify(id, b.build())
+    }
+
+    // ---------------- floating bubble ----------------
+
+    fun applyFloating() {
+        ui.post {
+            val want = getSharedPreferences("rs", MODE_PRIVATE).getBoolean("floating", true)
+            if (want && bubble == null) addBubble()
+            if (!want && bubble != null) removeBubble()
+        }
+    }
+
+    private fun addBubble() {
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val d = resources.displayMetrics.density
+        val size = (56 * d).toInt()
+        val pad = (14 * d).toInt()
+
+        val root = FrameLayout(this)
+        val icon = ImageView(this)
+        icon.setImageResource(R.drawable.ic_play)
+        icon.setBackgroundResource(R.drawable.bg_bubble_idle)
+        icon.setPadding(pad, pad, pad, pad)
+        root.addView(icon, FrameLayout.LayoutParams(size, size))
+
+        val badge = TextView(this)
+        badge.setBackgroundResource(R.drawable.bg_badge)
+        badge.setTextColor(Color.WHITE)
+        badge.textSize = 10f
+        badge.gravity = Gravity.CENTER
+        badge.setPadding((5 * d).toInt(), 0, (5 * d).toInt(), 0)
+        badge.visibility = android.view.View.GONE
+        val bl = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, (18 * d).toInt())
+        bl.gravity = Gravity.TOP or Gravity.END
+        root.addView(badge, bl)
+
+        val lp = WindowManager.LayoutParams(
+            size,
+            size,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = resources.displayMetrics.widthPixels - size - (8 * d).toInt()
+        lp.y = (resources.displayMetrics.heightPixels * 0.4f).toInt()
+
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        root.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX
+                    downY = e.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (e.rawX - downX).toInt()
+                    val dy = (e.rawY - downY).toInt()
+                    if (Math.abs(dx) > 12 || Math.abs(dy) > 12) moved = true
+                    if (moved) {
+                        lp.x = startX + dx
+                        lp.y = startY + dy
+                        wm.updateViewLayout(root, lp)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) onBubbleTap()
+                    true
+                }
+                else -> true
             }
         }
 
-        val values = ContentValues()
-        values.put(MediaStore.Images.Media.DISPLAY_NAME, name)
-        values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-        values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ReviewShot/")
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-        val out = contentResolver.openOutputStream(uri) ?: return false
-        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
-        out.close()
-        return true
-    }
-
-    // ------------------------------------------------------------------
-    // Notification (tune)
-    // ------------------------------------------------------------------
-    private fun notifyUser(id: Int, title: String, text: String, loud: Boolean) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("done", "Kaam khatam", NotificationManager.IMPORTANCE_HIGH))
-        nm.createNotificationChannel(NotificationChannel("progress", "Progress", NotificationManager.IMPORTANCE_LOW))
-        val channelId = if (loud) "done" else "progress"
-        val n = Notification.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setOnlyAlertOnce(true)
-            .build()
-        if (loud) {
-            nm.cancel(1)
+        try {
+            wm.addView(root, lp)
+            bubble = root
+            bubbleIcon = icon
+            bubbleBadge = badge
+            bubbleParams = lp
+            refreshBubble()
+        } catch (e: Exception) {
+            bubble = null
         }
-        nm.notify(id, n)
     }
 
-    private fun fail(reason: String) {
-        Shared.status = "Ruk gaya: $reason"
-        notifyUser(2, "ReviewShot ruk gaya", reason, true)
+    private fun removeBubble() {
+        val b = bubble ?: return
+        try {
+            (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(b)
+        } catch (e: Exception) {
+        }
+        bubble = null
+        bubbleIcon = null
+        bubbleBadge = null
+        bubbleParams = null
+    }
+
+    private fun onBubbleTap() {
+        if (Shared.running) stopNow() else startJob(1000)
+    }
+
+    private fun setBubbleAlpha(a: Float) {
+        ui.post { bubble?.alpha = a }
+    }
+
+    private fun refreshBubble() {
+        ui.post {
+            val icon = bubbleIcon
+            val badge = bubbleBadge
+            if (icon != null && badge != null) {
+                if (Shared.running) {
+                    icon.setImageResource(R.drawable.ic_stop)
+                    icon.setBackgroundResource(R.drawable.bg_bubble_run)
+                    badge.text = Shared.count.toString()
+                    badge.visibility = android.view.View.VISIBLE
+                } else {
+                    icon.setImageResource(R.drawable.ic_play)
+                    icon.setBackgroundResource(R.drawable.bg_bubble_idle)
+                    badge.visibility = android.view.View.GONE
+                }
+            }
+        }
     }
 }
