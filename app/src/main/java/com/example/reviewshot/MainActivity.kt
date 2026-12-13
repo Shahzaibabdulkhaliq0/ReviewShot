@@ -2,12 +2,12 @@ package com.example.reviewshot
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.widget.Button
-import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 
@@ -20,7 +20,9 @@ class MainActivity : Activity() {
     private val refresher = object : Runnable {
         override fun run() {
             val serviceText = if (ReviewService.instance == null) "Service: OFF (Accessibility Settings mein ON karo)" else "Service: ON"
-            tvStatus.text = serviceText + "\n\n" + Shared.status
+            val tree = getSharedPreferences("rs", MODE_PRIVATE).getString("tree", null)
+            val folderText = if (tree == null) "Folder: chuna nahi (default: Pictures/ReviewShot)" else "Folder: " + Uri.parse(tree).lastPathSegment
+            tvStatus.text = serviceText + "\n" + folderText + "\n\n" + Shared.status
             handler.postDelayed(this, 1000)
         }
     }
@@ -32,55 +34,49 @@ class MainActivity : Activity() {
         // Notification (tune) ki permission
         requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
 
-        val etCategory = findViewById<EditText>(R.id.etCategory)
-        val etApp = findViewById<EditText>(R.id.etApp)
+        val btnFolder = findViewById<Button>(R.id.btnFolder)
         val btnStart = findViewById<Button>(R.id.btnStart)
-        val btnSimple = findViewById<Button>(R.id.btnSimple)
         val btnStop = findViewById<Button>(R.id.btnStop)
         val btnSettings = findViewById<Button>(R.id.btnSettings)
         tvStatus = findViewById(R.id.tvStatus)
+
+        btnFolder.setOnClickListener {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 11)
+        }
 
         btnSettings.setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
         btnStop.setOnClickListener {
-            Shared.stopRequested = true
-            Toast.makeText(this, "Stop request bhej di", Toast.LENGTH_SHORT).show()
+            ReviewService.instance?.stopNow()
+            Toast.makeText(this, "Stop", Toast.LENGTH_SHORT).show()
         }
 
         btnStart.setOnClickListener {
-            val category = etCategory.text.toString().trim()
-            val appName = etApp.text.toString().trim()
             val service = ReviewService.instance
-
-            if (category.isEmpty() || appName.isEmpty()) {
-                Toast.makeText(this, "Category aur App name dono likho", Toast.LENGTH_LONG).show()
-            } else if (service == null) {
+            if (service == null) {
                 Toast.makeText(this, "Pehle Accessibility service ON karo", Toast.LENGTH_LONG).show()
             } else if (Shared.running) {
                 Toast.makeText(this, "Pehle se chal raha hai", Toast.LENGTH_LONG).show()
             } else {
-                service.startJob(category, appName)
-                Toast.makeText(this, "10 sec mein Play Store ka reviews page kholo", Toast.LENGTH_LONG).show()
+                service.startJob()
+                Toast.makeText(this, "8 sec mein shuru. Ab woh screen kholo jo scroll karwani hai", Toast.LENGTH_LONG).show()
             }
         }
+    }
 
-        btnSimple.setOnClickListener {
-            val category = etCategory.text.toString().trim()
-            val appName = etApp.text.toString().trim()
-            val service = ReviewService.instance
-
-            if (category.isEmpty() || appName.isEmpty()) {
-                Toast.makeText(this, "Category aur App name dono likho", Toast.LENGTH_LONG).show()
-            } else if (service == null) {
-                Toast.makeText(this, "Pehle Accessibility service ON karo", Toast.LENGTH_LONG).show()
-            } else if (Shared.running) {
-                Toast.makeText(this, "Pehle se chal raha hai", Toast.LENGTH_LONG).show()
-            } else {
-                service.startSimpleJob(category, appName)
-                Toast.makeText(this, "10 sec mein reviews page (star filter laga kar) kholo", Toast.LENGTH_LONG).show()
-            }
+    // Folder chunne ke baad
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        if (requestCode == 11 && resultCode == RESULT_OK && uri != null) {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+            getSharedPreferences("rs", MODE_PRIVATE).edit().putString("tree", uri.toString()).apply()
+            Toast.makeText(this, "Folder set ho gaya", Toast.LENGTH_SHORT).show()
         }
     }
 

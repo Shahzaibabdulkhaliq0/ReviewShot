@@ -17,35 +17,18 @@
             android:textSize="26sp"
             android:textStyle="bold" />
 
-        <EditText
-            android:id="@+id/etCategory"
+        <Button
+            android:id="@+id/btnFolder"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:hint="Category name (e.g. Health)"
-            android:inputType="textCapWords"
-            android:singleLine="true" />
-
-        <EditText
-            android:id="@+id/etApp"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="App name (e.g. NoBeep)"
-            android:inputType="textCapWords"
-            android:singleLine="true" />
+            android:text="1. FOLDER CHUNO (jahan save hona hai)" />
 
         <Button
             android:id="@+id/btnStart"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="START (10 sec countdown)" />
-
-        <Button
-            android:id="@+id/btnSimple"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="SIMPLE START (sirf scroll + screenshots, ek folder)" />
+            android:text="2. START (phir woh screen kholo)" />
 
         <Button
             android:id="@+id/btnStop"
