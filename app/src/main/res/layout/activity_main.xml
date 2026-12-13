@@ -42,6 +42,12 @@
             android:text="START (10 sec countdown)" />
 
         <Button
+            android:id="@+id/btnSimple"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="SIMPLE START (sirf scroll + screenshots, ek folder)" />
+
+        <Button
             android:id="@+id/btnStop"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

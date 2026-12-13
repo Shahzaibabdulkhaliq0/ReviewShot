@@ -35,6 +35,7 @@ class MainActivity : Activity() {
         val etCategory = findViewById<EditText>(R.id.etCategory)
         val etApp = findViewById<EditText>(R.id.etApp)
         val btnStart = findViewById<Button>(R.id.btnStart)
+        val btnSimple = findViewById<Button>(R.id.btnSimple)
         val btnStop = findViewById<Button>(R.id.btnStop)
         val btnSettings = findViewById<Button>(R.id.btnSettings)
         tvStatus = findViewById(R.id.tvStatus)
@@ -62,6 +63,23 @@ class MainActivity : Activity() {
             } else {
                 service.startJob(category, appName)
                 Toast.makeText(this, "10 sec mein Play Store ka reviews page kholo", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnSimple.setOnClickListener {
+            val category = etCategory.text.toString().trim()
+            val appName = etApp.text.toString().trim()
+            val service = ReviewService.instance
+
+            if (category.isEmpty() || appName.isEmpty()) {
+                Toast.makeText(this, "Category aur App name dono likho", Toast.LENGTH_LONG).show()
+            } else if (service == null) {
+                Toast.makeText(this, "Pehle Accessibility service ON karo", Toast.LENGTH_LONG).show()
+            } else if (Shared.running) {
+                Toast.makeText(this, "Pehle se chal raha hai", Toast.LENGTH_LONG).show()
+            } else {
+                service.startSimpleJob(category, appName)
+                Toast.makeText(this, "10 sec mein reviews page (star filter laga kar) kholo", Toast.LENGTH_LONG).show()
             }
         }
     }

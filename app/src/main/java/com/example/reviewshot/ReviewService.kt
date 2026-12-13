@@ -173,56 +173,146 @@ class ReviewService : AccessibilityService() {
             }
 
             // F) Screenshot lo, scroll karo, jab tak list khatam na ho
-            var shotNo = 0
-            while (shotNo < 500) {
-
-                if (Shared.stopRequested) {
-                    finish("Stop kar diya", counts)
-                    return
-                }
-
-                val bmp = takeShot()
-                if (bmp == null) {
-                    fail("Screenshot nahi ban saka")
-                    return
-                }
-                shotNo++
-                counts[star]++
-                val name = "${star}star_" + shotNo.toString().padStart(3, '0') + ".jpg"
-                val folder = Environment.DIRECTORY_PICTURES + "/reviews/" + cat + "/" + app + "/" + star + "★/"
-                val saved = saveShot(bmp, folder, name)
-                bmp.recycle()
-                if (!saved) {
-                    fail("Screenshot save nahi hua: $folder")
-                    return
-                }
-                Shared.status = "${star}★: $shotNo screenshots le liye (total ${counts.sum()})"
-                notifyUser(1, "ReviewShot chal raha hai", Shared.status, false)
-
-                // Scroll karo (thoda overlap rakhte hue) aur dekho screen badli ya nahi
-                val before = signature(readScreen())
-                swipe(0.78f, 0.28f, 900)
-                Thread.sleep(1800)
-                var after = signature(readScreen())
-
-                if (after == before) {
-                    // shayad reviews load ho rahe hain, thoda ruk kar dekho
-                    Thread.sleep(2500)
-                    after = signature(readScreen())
-                }
-                if (after == before) {
-                    // ek baar aur swipe karke dekho
-                    swipe(0.78f, 0.28f, 900)
-                    Thread.sleep(1800)
-                    after = signature(readScreen())
-                }
-                if (after == before) {
-                    break   // list khatam, agle star par
-                }
+            val folder = Environment.DIRECTORY_PICTURES + "/reviews/" + cat + "/" + app + "/" + star + "★/"
+            val taken = scrollAndShoot(folder, "${star}star_", "${star}★", counts.sum())
+            if (taken < 0) {
+                return
+            }
+            counts[star] = taken
+            if (Shared.stopRequested) {
+                finish("Stop kar diya", counts)
+                return
             }
         }
 
         finish("Kaam mukammal", counts)
+    }
+
+    // ------------------------------------------------------------------
+    // SIMPLE MODE: jahan screen hai wahin se scroll + screenshots, ek hi folder mein
+    // (star filter tum khud lagao)
+    // ------------------------------------------------------------------
+    fun startSimpleJob(category: String, appName: String) {
+        Shared.running = true
+        Shared.stopRequested = false
+        Thread {
+            try {
+                runSimple(category, appName)
+            } catch (e: Exception) {
+                fail("Error: " + e.toString())
+            } finally {
+                Shared.running = false
+            }
+        }.start()
+    }
+
+    private fun runSimple(category: String, appName: String) {
+        val illegal = Regex("[\\\\/:*?\"<>|]")
+        val cat = category.replace(illegal, "_")
+        val app = appName.replace(illegal, "_")
+
+        for (sec in 10 downTo 1) {
+            Shared.status = "Simple mode: $sec sec mein shuru. Play Store reviews page kholo"
+            Thread.sleep(1000)
+        }
+        if (readScreen().isEmpty()) {
+            fail("Play Store ki screen nahi mili. Reviews page khol kar dobara START karo.")
+            return
+        }
+
+        val folder = Environment.DIRECTORY_PICTURES + "/reviews/" + cat + "/" + app + "/"
+        val taken = scrollAndShoot(folder, "shot_", "Simple", 0)
+        if (taken < 0) {
+            return
+        }
+        val title = if (Shared.stopRequested) "Stop kar diya" else "Kaam mukammal"
+        val summary = "Total $taken screenshots. Folder: Pictures/reviews/$cat/$app"
+        Shared.status = "$title. $summary"
+        notifyUser(2, "ReviewShot: $title", summary, true)
+    }
+
+    // Scroll + screenshot loop. Return: kitne screenshots bane, ya -1 agar masla aaya
+    private fun scrollAndShoot(folder: String, prefix: String, label: String, totalSoFar: Int): Int {
+        var shotNo = 0
+        var sameHash = 0
+        var sameTree = 0
+        var lastHash = 0L
+        var lastTree = 0
+        var first = true
+
+        while (shotNo < 500) {
+            if (Shared.stopRequested) {
+                return shotNo
+            }
+
+            val bmp = takeShot()
+            if (bmp == null) {
+                fail("Screenshot nahi ban saka")
+                return -1
+            }
+            val hash = shotHash(bmp)
+            val tree = signature(readScreen())
+
+            if (first || hash != lastHash) {
+                shotNo++
+                val name = prefix + shotNo.toString().padStart(3, '0') + ".jpg"
+                val saved = saveShot(bmp, folder, name)
+                if (!saved) {
+                    bmp.recycle()
+                    fail("Screenshot save nahi hua: $folder")
+                    return -1
+                }
+                sameHash = 0
+                sameTree = 0
+                Shared.status = "$label: $shotNo screenshots (total ${totalSoFar + shotNo})"
+                notifyUser(1, "ReviewShot chal raha hai", Shared.status, false)
+            } else {
+                sameHash++
+                if (tree == lastTree) {
+                    sameTree++
+                }
+            }
+            first = false
+            lastHash = hash
+            lastTree = tree
+            bmp.recycle()
+
+            // List khatam: screen bhi wohi, aur tree bhi wohi, 3 baar lagatar
+            if (sameHash >= 3 && sameTree >= 3) {
+                break
+            }
+
+            // Scroll karo (thoda overlap ke saath). Atak jaye to doosra tareeqa
+            if (sameHash == 2) {
+                scrollForwardAction()
+            } else {
+                swipe(0.78f, 0.28f, 900)
+            }
+            Thread.sleep(1800L + 700L * sameHash)
+        }
+        return shotNo
+    }
+
+    private fun scrollForwardAction() {
+        val items = readScreen()
+        val list = items.firstOrNull { it.node.isScrollable && it.rect.height() > 800 }
+        list?.node?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+    }
+
+    // Screenshot ka chhota sa "fingerprint": do screenshot same hain ya nahi
+    private fun shotHash(bmp: Bitmap): Long {
+        var h = 1125899906842597L
+        var y = (bmp.height * 0.08).toInt()
+        val yEnd = (bmp.height * 0.92).toInt()
+        while (y < yEnd) {
+            var x = 0
+            while (x < bmp.width) {
+                h = h * 31 + bmp.getPixel(x, y)
+                x += 24
+            }
+            y += 24
+        }
+        return h
     }
 
     // ------------------------------------------------------------------
@@ -233,12 +323,14 @@ class ReviewService : AccessibilityService() {
         for (w in windows) {
             val r = w.root
             if (r != null && r.packageName?.toString() == "com.android.vending") {
+                r.refresh()
                 collect(r, out)
             }
         }
         if (out.isEmpty()) {
             val r = rootInActiveWindow
             if (r != null && r.packageName?.toString() == "com.android.vending") {
+                r.refresh()
                 collect(r, out)
             }
         }
